@@ -24,4 +24,5 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # tini reaps cron's children; cron runs in the foreground as PID-managed process.
+# nosemgrep: dockerfile.security.missing-user-entrypoint.missing-user-entrypoint -- cron and /etc/environment need root; the container only makes outbound HTTPS calls
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
