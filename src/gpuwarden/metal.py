@@ -358,7 +358,7 @@ def _get(url: str, key: str = "", timeout: int = 8):
     if key:
         req.add_header("Authorization", f"Bearer {key}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- callers only pass http://127.0.0.1:<port> URLs
             return r.status, r.read().decode()
     except urllib.error.HTTPError as ex:
         return ex.code, ""
@@ -526,7 +526,7 @@ def _verify(c, e, base: str, key: str, container=None) -> int:
                                  headers={"Authorization": f"Bearer {key}",
                                           "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with urllib.request.urlopen(req, timeout=180) as r:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- base is http://127.0.0.1:<port>
             choice = json.loads(r.read())["choices"][0]
         calls = choice["message"].get("tool_calls") or []
         args = json.loads(calls[0]["function"]["arguments"]) if calls else {}
