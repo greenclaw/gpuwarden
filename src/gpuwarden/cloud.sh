@@ -3,6 +3,7 @@
 # cloud.sh — RunPod backend for gpuwarden: serve a model from its serve.env on a rented GPU pod.
 #
 #   cloud.sh up <label> [--gpu "NVIDIA RTX PRO 5000 Blackwell"] [--cloud COMMUNITY]
+#     GW_GPU_FALLBACKS="<gpu id>|<cloud>;..." — other cards to try when the first has no capacity
 #   cloud.sh status                 # pods + uptime + $/h + spent + account balance
 #   cloud.sh down <podId|--all>     # terminate + report final cost
 #
@@ -63,38 +64,62 @@ case "${1:-}" in
 
     # No provider-side auto-terminate any more: RunPod REST v2 has no such field and runpodctl dropped
     # --terminate-after (REST v1 retired 2026-11-15). Teardown rests on `gwctl down` + the late sweep.
-    echo "[cloud] creating pod: $LABEL on '$GPU' ($CLOUD)"
-    # RAW is the unredacted stdout: parsed for the pod id, NEVER printed. runpodctl v3 prints indented
-    # JSON with the key on its own line of the env array; dropping that line before the parse left a
-    # trailing comma (invalid JSON) and a created, billing pod was reported as unparseable.
-    RAW=$(runpodctl pod create --name "gw-$LABEL" --gpu-id "$GPU" --cloud-type "$CLOUD" \
-      --image "${IMAGE:?serve.env must set IMAGE (pin it by digest)}" ${MIN_CUDA:+--min-cuda-version "$MIN_CUDA"} \
-      --container-disk-in-gb "${DISK_GB:-80}" \
-      --ports "8000/http" \
-      --env "{\"VLLM_API_KEY\":\"$VLLM_POD_KEY\"}" --docker-args "$ARGS" 2>"$ERRF") || true   # failure is reported below, not by set -e
-    OUT=$(printf '%s\n' "$RAW" | grep -vF -f "$PATFILE" || true)   # the redacted copy: the only one printed
-    # stderr is kept apart: runpodctl v3 prints notices/warnings there, and mixed into the success JSON
-    # they broke the id parse below (a created, billing pod reported as unparseable).
-    ALL="$(grep -vF -f "$PATFILE" "$ERRF" || true)"$'\n'"$OUT"
+    # GW_GPU_FALLBACKS: extra "<gpu id>|<cloud>" choices, ';'-separated, tried in order after --gpu/--cloud
+    # when that card has no capacity (cloud may be omitted = same cloud). Every round of the retry loop walks
+    # the whole list; the sleep is between rounds. Unset = only --gpu/--cloud, exactly as before.
+    OPTIONS=("$GPU|$CLOUD")
+    if [ -n "${GW_GPU_FALLBACKS:-}" ]; then
+      IFS=';' read -r -a _fb <<< "$GW_GPU_FALLBACKS"
+      for o in "${_fb[@]}"; do
+        o="${o#"${o%%[![:space:]]*}"}"; o="${o%"${o##*[![:space:]]}"}"   # trim spaces around an entry
+        [ -n "$o" ] || continue
+        case "$o" in *"|"*) OPTIONS+=("$o");; *) OPTIONS+=("$o|$CLOUD");; esac
+      done
+    fi
+    echo "[cloud] creating pod: $LABEL on '$GPU' ($CLOUD)$([ ${#OPTIONS[@]} -gt 1 ] && echo ", ${#OPTIONS[@]} GPU choices")"
     # KNOWN LIMITATION: runpodctl's --env takes only a JSON string, so the endpoint key is unavoidably
     # in runpodctl's argv for the duration of the create call (readable via ps on a shared host).
     # Keep hosts single-tenant; the proper fix is to create pods through the GraphQL API (see gql()).
 
-    PID=$(printf '%s' "$RAW" | python3 -c 'import sys,json
+    # A capacity miss ("no longer any instances available") is common on COMMUNITY and transient, so the
+    # create is retried; the window is GW_CREATE_ATTEMPTS x GW_CREATE_RETRY_SLEEP (gwctl widens its
+    # timeout to match, see up_timeout in cli.py). `rc` is captured explicitly: under `set -e` a failed runpodctl used to kill the
+    # script before its output was printed, leaving the caller a bare "rc=1".
+    ATTEMPTS="${GW_CREATE_ATTEMPTS:-3}"; PID=""
+    for attempt in $(seq 1 "$ATTEMPTS"); do
+     for opt in "${OPTIONS[@]}"; do
+      GPU="${opt%%|*}"; CLOUD="${opt#*|}"
+      RAW=$(runpodctl pod create --name "gw-$LABEL" --gpu-id "$GPU" --cloud-type "$CLOUD" \
+        --image "${IMAGE:?serve.env must set IMAGE (pin it by digest)}" ${MIN_CUDA:+--min-cuda-version "$MIN_CUDA"} \
+        --container-disk-in-gb "${DISK_GB:-80}" \
+        --ports "8000/http" \
+        --env "{\"VLLM_API_KEY\":\"$VLLM_POD_KEY\"}" --docker-args "$ARGS" 2>"$ERRF") && rc=0 || rc=$?
+      # RAW is never printed: the id is parsed from it, and only the redacted copy (OUT) is shown. Redacting
+      # first dropped the VLLM_API_KEY line of v3's multi-line JSON and left invalid JSON — no id.
+      OUT=$(printf '%s\n' "$RAW" | grep -vF -f "$PATFILE" || true)
+      # stderr is kept apart: runpodctl v3 prints notices/warnings there, and mixed into the success JSON
+      # they broke the id parse below (a created, billing pod reported as unparseable).
+      ALL="$(grep -vF -f "$PATFILE" "$ERRF" || true)"$'\n'"$OUT"
+
+      PID=$(printf '%s' "$RAW" | python3 -c 'import sys,json
 try: print(json.load(sys.stdin).get("id",""))
 except Exception: print("")' || true)
-    if [ -z "$PID" ]; then
+      [ -n "$PID" ] && { echo "[cloud] created on '$GPU' ($CLOUD)"; break 2; }
       # Distinguish "create failed" from "created but I cannot parse the id" — the latter means a pod
-      # may be BILLING with no id recorded anywhere, which must never look like a plain failure.
+      # may be BILLING with no id recorded anywhere, which must never look like a plain failure and
+      # must never be retried (a second create would bill twice).
       if printf '%s' "$ALL" | grep -qiE '"id"|created|create_uncertain|pod .* started'; then
         echo "[cloud] URGENT: pod may have been CREATED but its id could not be parsed." >&2
         echo "[cloud] Check the RunPod console NOW and terminate it manually. Raw output:" >&2
-      else
-        echo "[cloud] pod create failed:" >&2
+        printf '%s\n' "$ALL" | head -10 >&2
+        exit 1
       fi
+      echo "[cloud] pod create failed on '$GPU' ($CLOUD) (attempt $attempt/$ATTEMPTS, runpodctl rc=$rc):" >&2
       printf '%s\n' "$ALL" | head -10 >&2
-      exit 1
-    fi
+     done
+      [ "$attempt" -lt "$ATTEMPTS" ] && sleep "${GW_CREATE_RETRY_SLEEP:-60}"
+    done
+    [ -n "$PID" ] || exit 1
 
     BASE="https://${PID}-8000.proxy.runpod.net"
     echo "[cloud] pod $PID | $BASE/v1"
@@ -104,7 +129,10 @@ except Exception: print("")' || true)
       [ "$code" = "200" ] && {
         if [ -n "${WARMUP_CMD:-}" ]; then
           echo "[cloud] HEALTHY — running warmup hook..."
-          # The hook points consumers at the pod: retry it; GW_WARMUP_STRICT=1 tears the pod down after 3 failures.
+          # The hook is what points consumers at the new pod (e.g. writes base_url to a DB).
+          # A transient failure here must not strand a healthy pod nobody knows about, so retry;
+          # with GW_WARMUP_STRICT=1 a hook that still fails tears the pod down — a healthy
+          # endpoint that nothing points at only burns money.
           warm_ok=0
           for _try in 1 2 3; do
             if BASE_URL="$BASE/v1" SERVED_MODEL="$SERVED_NAME" LABEL="$LABEL" \

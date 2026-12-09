@@ -18,7 +18,9 @@ Hard-won rules this module encodes (each cost a real incident):
     looks healthy while nvidia-smi says "No devices were found" (VBIOS ??.??, firmware N/A).
   * vLLM does NOT auto-enable prefix caching for hybrid-Mamba models (Qwen3.6-A3B & friends);
     omit --enable-prefix-caching and you silently serve a config no benchmark was taken on.
-  * An empty VLLM_API_KEY means an unauthenticated OpenAI endpoint — refuse, never hope.
+  * An empty VLLM_API_KEY means an unauthenticated OpenAI endpoint — refuse, never hope. The one
+    keyless shape is HOST on loopback behind `gwctl proxy`, where nginx is the authentication
+    (and extra engine keys are refused there: give each consumer a line in the clients file).
   * Extra consumers get their own key: VLLM_EXTRA_API_KEYS in KEYS_FILE/env (comma- or
     whitespace-separated; the main VLLM_API_KEY stays required and is what verify uses). Keys reach
     vLLM as `--api-key K1 K2 ...` via compose interpolation, never written into compose.yaml; they
@@ -27,6 +29,7 @@ Hard-won rules this module encodes (each cost a real incident):
     container (a cold start).
     Adding or removing one needs a vLLM restart = a cold start. vLLM's key check covers only /v1,
     /v2 and /inference — /invocations stays open, so the network rule is the real cut-off.
+    `gwctl proxy` removes both limits.
   * A driver upgrade under a running serve is invisible until the next restart: the loaded module
     stays old, userspace goes new, NVML refuses to init, and the stale CDI spec still names the old
     libraries. provision checks module-vs-userspace, CDI mount sources, and that the driver is held.
@@ -60,13 +63,24 @@ def read_serve_env(c: dict, label: str) -> dict:
     if "@sha256:" not in e["IMAGE"]:
         print("WARN: IMAGE is not pinned by digest — a tag can be re-pushed under you", file=sys.stderr)
     e["_label"], e["_path"] = label, path
+    from . import proxy
+    errs = proxy.check_env(e)
+    if errs:
+        sys.exit(f"{path}: " + "; ".join(errs))
     return e
 
 
-def vllm_args(e: dict) -> list:
+def local_base(e: dict) -> str:
+    """Where gwctl itself reaches the engine on this box."""
+    from . import proxy
+    return "http://" + proxy.hostport(proxy.connect_host(e.get("HOST", "0.0.0.0")), e.get("PORT", "8000"))
+
+
+def vllm_args(e: dict, host=None) -> list:
     """The one authoritative arg builder — parity with cloud.sh's ARGS line. Toggles default ON
     because every recorded benchmark ran with them; set PREFIX_CACHING=0 / TRUST_REMOTE_CODE=0
-    in serve.env to opt out deliberately (and re-bench)."""
+    in serve.env to opt out deliberately (and re-bench). HOST (default 0.0.0.0) is the metal bind
+    address: 127.0.0.1 puts the engine behind `gwctl proxy`; a pod always binds 0.0.0.0."""
     a = ["--model", e["MODEL"]]
     if e.get("REVISION"):
         a += ["--revision", e["REVISION"]]
@@ -82,17 +96,49 @@ def vllm_args(e: dict) -> list:
         a += ["--enable-prefix-caching"]
     a += ["--max-model-len", e["MAXLEN"]]
     a += shlex.split(e.get("EXTRA_ARGS", ""))
-    a += ["--host", "0.0.0.0", "--port", e.get("PORT", "8000")]
+    a += ["--host", host or e.get("HOST", "0.0.0.0"), "--port", e.get("PORT", "8000")]
     return a
 
 
+# vLLM settings serve.env may pass to the engine's environment (vLLM docs/usage/security.md).
+ENGINE_ENV = {
+    "VLLM_MAX_N_SEQUENCES": re.compile(r"[1-9]\d{0,4}"),   # we serve n=1; vLLM default is 16384
+    # Address vLLM's processes find each other on. Does NOT move the gloo/NCCL listeners (README).
+    "VLLM_HOST_IP": re.compile(r"[0-9a-fA-F.:]{2,45}"),
+    # Interface torch.distributed's gloo / NCCL listeners bind to (`lo` keeps them off the network).
+    "GLOO_SOCKET_IFNAME": re.compile(r"[A-Za-z0-9_.-]{1,15}"),
+    "NCCL_SOCKET_IFNAME": re.compile(r"[A-Za-z0-9_.^=,-]{1,64}"),
+}
+
+
+def engine_env(e: dict) -> dict:
+    out = {}
+    for k, pat in ENGINE_ENV.items():
+        if e.get(k):
+            if not pat.fullmatch(e[k]):
+                sys.exit(f"{e['_path']}: bad {k}={e[k]}")
+            out[k] = e[k]
+    return out
+
+
 def render_compose(e: dict) -> str:
+    from . import proxy
     args = "\n".join(f"      {x}" for x in vllm_args(e))
     cache = e.get("HF_CACHE", "~/.cache/huggingface").replace("~", "${HOME}")
+    env_lines = [f"      {k}: \"{v}\"" for k, v in engine_env(e).items()]
+    if proxy.keyless(e):
+        head = ("# NO API key: the engine listens on loopback only and `gwctl proxy` (nginx) is the\n"
+                "# authentication. Any other bind without a key is refused by gwctl.")
+        api_key = ""
+    else:
+        head = ("# Keys are interpolated from the environment at `up` time (gwctl serve injects them from KEYS_FILE),\n"
+                "# never written here. The ${...:?} guard makes a bare `docker compose up` fail closed instead of\n"
+                "# serving keyless; VLLM_EXTRA_API_KEYS is space-joined, so empty adds no argv entry.")
+        api_key = ("      --api-key ${VLLM_API_KEY:?refusing to serve an unauthenticated endpoint} "
+                   "${VLLM_EXTRA_API_KEYS:-}\n")
+    environment = ("    environment:\n" + "\n".join(env_lines) + "\n") if env_lines else ""
     return f"""# rendered by `gwctl render {e['_label']}` from serve.env — regenerate, don't hand-edit
-# Keys are interpolated from the environment at `up` time (gwctl serve injects them from KEYS_FILE),
-# never written here. The ${{...:?}} guard makes a bare `docker compose up` fail closed instead of
-# serving keyless; VLLM_EXTRA_API_KEYS is space-joined, so empty adds no argv entry.
+{head}
 services:
   vllm:
     image: {e['IMAGE']}
@@ -100,7 +146,7 @@ services:
     restart: unless-stopped
     network_mode: host
     ipc: host
-    volumes:
+{environment}    volumes:
       - {cache}:/root/.cache/huggingface
     deploy:
       resources:
@@ -111,14 +157,13 @@ services:
               capabilities: [gpu]
     command: >
 {args}
-      --api-key ${{VLLM_API_KEY:?refusing to serve an unauthenticated endpoint}} ${{VLLM_EXTRA_API_KEYS:-}}
-"""
+{api_key}"""
 
 
 def render_k8s(e: dict) -> str:
     """A reviewed starting point, not a fire-and-forget: storage class, GPU operator setup and
     ingress are cluster-specific. The args block is the same authoritative vllm_args()."""
-    args = "\n".join(f"            - \"{x}\"" for x in vllm_args(e))
+    args = "\n".join(f"            - \"{x}\"" for x in vllm_args(e, host="0.0.0.0"))  # pod: Service in front
     port = e.get("PORT", "8000")
     name = f"gw-{e['_label']}"
     return f"""# rendered by `gwctl render {e['_label']} --target k8s` — STARTING POINT, review before applying.
@@ -261,6 +306,35 @@ def aside_action(exists_project, project: str, replace: bool) -> str:
     return "inplace" if exists_project == project else "refuse"
 
 
+def proxy_refusal(e: dict, proxy_before: bool, listening):
+    """A proxy left running in a shape this serve does not expect. Without PROXY_PORT it may hold
+    the engine's port; on another `listen` (the staging proxy on 8010, say) it is not the proxy
+    this serve will check — and a failed check would leave it up while the old serve cannot get
+    the port back. None = go ahead."""
+    from . import proxy
+    if not proxy_before:
+        return None
+    name, label = proxy.container(e), e["_label"]
+    if not proxy.enabled(e):
+        return (f"{name} is still running but serve.env has no PROXY_PORT; it may hold the port this "
+                f"serve needs. `gwctl proxy {label} down` first (keep PROXY_PORT in serve.env until then)")
+    want = proxy.listen_spec(e)
+    if listening != want:
+        return (f"{name} is running with `listen {listening}` but serve.env wants `listen {want}` "
+                f"(a staging proxy left up?). `gwctl proxy {label} down` first")
+    return None
+
+
+def cutover_refusal(action: str, proxy_before: bool):
+    """Putting a proxy in front for the first time over an existing serve needs --replace: a plain
+    serve recreates that container in place, so a proxy failing afterwards would leave the engine
+    on loopback, nothing on the public port, and nothing to roll back to. None = go ahead."""
+    if action == "inplace" and not proxy_before:
+        return ("first proxy cutover over an existing serve — re-run with --replace, so a failed "
+                "proxy can hand the port back to the serve it replaced")
+    return None
+
+
 def rollback_plan(own: str, replaced: list, renamed=None) -> list:
     """What a failed serve must undo: stop its own container (restart: unless-stopped would
     otherwise loop it forever) and start again every serve that --replace stopped for it. An
@@ -353,10 +427,34 @@ def extra_api_keys(env: dict, main: str) -> list:
     return keys
 
 
-def _get(url: str, key: str = "", timeout: int = 8):
-    req = urllib.request.Request(url)
+def engine_key(c: dict, e: dict):
+    """The key the engine itself checks — None behind the proxy, where it has none."""
+    from . import proxy
+    if proxy.keyless(e):
+        return None
+    return _vllm_key(c)
+
+
+def _request(url: str, key: str = "", data: bytes | None = None) -> urllib.request.Request:
+    """The one place HTTP requests are built. urllib's default Python-urllib User-Agent is
+    refused (403, error 1010) by Cloudflare in front of hosted-pod proxy URLs."""
+    from . import __version__
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": f"gpuwarden/{__version__}"})
     if key:
         req.add_header("Authorization", f"Bearer {key}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    return req
+
+
+def _base_url(url: str) -> str:
+    """--url may be the base or the /v1 form gwctl prints; verify appends /v1/... itself."""
+    url = url.rstrip("/")
+    return url[:-3].rstrip("/") if url.endswith("/v1") else url
+
+
+def _get(url: str, key: str = "", timeout: int = 8):
+    req = _request(url, key)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode()
@@ -377,17 +475,27 @@ def running_containers() -> list:
     return out
 
 
-def _rollback(c, own: str, replaced: list, base_port: str = "8000", renamed=None) -> int:
+def rollback_bases(e: dict) -> list:
+    """Where a restored serve may answer: the new config's own address, and — when this serve put
+    the engine behind the proxy — the proxy's port, which the old, pre-proxy serve listened on."""
+    from . import proxy
+    bases = [local_base(e)]
+    if proxy.enabled(e):
+        bases.append("http://" + proxy.hostport("127.0.0.1", e["PROXY_PORT"]))
+    return bases
+
+
+def _rollback(c, own: str, replaced: list, bases=("http://127.0.0.1:8000",), renamed=None) -> int:
     """Undo a failed serve and report whether what it replaced is serving again."""
     from .cli import log
     for cmd in rollback_plan(own, replaced, renamed):
         rc = subprocess.run(cmd, capture_output=True, text=True).returncode
         log(c, f"serve: rollback: {' '.join(cmd[1:])} -> rc={rc}")
     if replaced:
-        base = f"http://127.0.0.1:{base_port}"
         for _ in range(60):                    # 10 min: a restarted serve re-warms its engine
-            if _get(base + "/health")[0] == 200:
-                log(c, f"serve: rollback: {[(renamed or {}).get(r, r) for r in replaced]} healthy again at {base}")
+            up = next((b for b in bases if _get(b + "/health")[0] == 200), None)
+            if up:
+                log(c, f"serve: rollback: {[(renamed or {}).get(r, r) for r in replaced]} healthy again at {up}")
                 break
             time.sleep(10)
         else:
@@ -396,11 +504,24 @@ def _rollback(c, own: str, replaced: list, base_port: str = "8000", renamed=None
 
 
 def cmd_serve(c, a) -> int:
+    from . import proxy
     from .cli import load_keys, log
     e = read_serve_env(c, a.label)
-    key = _vllm_key(c)
-    extras = extra_api_keys(load_keys(c), key)
+    key = engine_key(c, e)
+    if key:
+        extras = extra_api_keys(load_keys(c), key)
+    else:
+        if (load_keys(c).get("VLLM_EXTRA_API_KEYS") or "").strip():
+            log(c, "serve: REFUSING — VLLM_EXTRA_API_KEYS is set, but behind `gwctl proxy` the engine has "
+                   "no key at all: give each consumer a line in the clients file instead")
+            return 1
+        extras = []
     own, project = container_name(e), compose_project(a.label)
+    proxy_before = proxy.running(e)
+    why = proxy_refusal(e, proxy_before, proxy.current_listen(e) if proxy_before else None)
+    if why:
+        log(c, f"serve: REFUSING — {why}")
+        return 1
     renamed = {}
     st = subprocess.run(["docker", "inspect", "-f",
                          '{{index .Config.Labels "com.docker.compose.project"}}', own],
@@ -411,6 +532,19 @@ def cmd_serve(c, a) -> int:
         log(c, f"serve: REFUSING — '{own}' exists but belongs to compose project '{theirs or '?'}'; "
                "re-run with --replace to take it over (it is renamed, not deleted)")
         return 1
+    if proxy.enabled(e):
+        # Everything the proxy needs is checked BEFORE the old serve is touched: a missing clients
+        # file or an unpullable image discovered after the stop would be an outage with no way back.
+        why = cutover_refusal(action, proxy_before)
+        if why:
+            log(c, f"serve: REFUSING — {why}")
+            return 1
+        proxy.load_clients(c)
+        img = e.get("PROXY_IMAGE", proxy.DEFAULT_IMAGE)
+        pull = subprocess.run(["docker", "pull", "-q", img], capture_output=True, text=True)
+        if pull.returncode != 0:
+            log(c, f"serve: REFUSING — cannot pull the proxy image {img}: {(pull.stderr or '').strip()[-300:]}")
+            return 1
     if action == "aside":
         new = f"{own}-replaced-{time.strftime('%Y%m%dT%H%M%S')}"
         subprocess.run(["docker", "rename", own, new], capture_output=True, text=True)
@@ -434,13 +568,14 @@ def cmd_serve(c, a) -> int:
     up = ["docker", "compose", "-f", str(compose), "-p", project, "up", "-d"]
     if getattr(a, "recreate", False):          # fresh engine = empty prefix cache, same config
         up.append("--force-recreate")
-    r = subprocess.run(up,
-                       env={**os.environ, "VLLM_API_KEY": key,
-                            "VLLM_EXTRA_API_KEYS": " ".join(extras)}, capture_output=True, text=True)
+    run_env = {k: v for k, v in os.environ.items() if k not in ("VLLM_API_KEY", "VLLM_EXTRA_API_KEYS")}
+    if key:
+        run_env.update(VLLM_API_KEY=key, VLLM_EXTRA_API_KEYS=" ".join(extras))
+    r = subprocess.run(up, env=run_env, capture_output=True, text=True)
     if r.returncode != 0:
         log(c, f"serve: docker compose FAILED rc={r.returncode}\n{(r.stderr or '').strip()[-600:]}")
-        return _rollback(c, own, replaced, base_port=e.get("PORT", "8000"), renamed=renamed)
-    base = f"http://127.0.0.1:{e.get('PORT', '8000')}"
+        return _rollback(c, own, replaced, bases=rollback_bases(e), renamed=renamed)
+    base = local_base(e)
     for i in range(360):                       # 360 x 10s = 60 min ceiling
         code, _ = _get(base + "/health")
         if code == 200:
@@ -453,16 +588,26 @@ def cmd_serve(c, a) -> int:
                                   capture_output=True, text=True)
             log(c, f"serve: FAILED — {why}; last log lines:\n"
                    f"{((tail.stdout or '') + (tail.stderr or '')).strip()[-2500:]}")
-            return _rollback(c, own, replaced, base_port=e.get("PORT", "8000"), renamed=renamed)
+            return _rollback(c, own, replaced, bases=rollback_bases(e), renamed=renamed)
         time.sleep(10)
     else:
         log(c, f"serve: NOT healthy after 60 min — docker logs {own}")
-        return _rollback(c, own, replaced, base_port=e.get("PORT", "8000"), renamed=renamed)
+        return _rollback(c, own, replaced, bases=rollback_bases(e), renamed=renamed)
     log(c, f"serve: healthy at {base}")
     rc = _verify(c, e, base, key, container=own)
     if rc != 0 and (replaced or renamed):
         log(c, "serve: verify FAILED on the new serve — rolling back to what it replaced")
-        return _rollback(c, own, replaced, base_port=e.get("PORT", "8000"), renamed=renamed)
+        return _rollback(c, own, replaced, bases=rollback_bases(e), renamed=renamed)
+    if rc == 0 and proxy.enabled(e):
+        # Only now, with the engine proven healthy: the proxy takes PROXY_PORT — on a first
+        # cutover the port the old, directly exposed serve has just given up.
+        if proxy.up(c, e, key) != 0:
+            if not proxy_before:
+                proxy.down(c, e)               # free the port before the old serve takes it back
+            if replaced or renamed:
+                log(c, "serve: the proxy FAILED in front of the new serve — rolling back")
+                return _rollback(c, own, replaced, bases=rollback_bases(e), renamed=renamed)
+            return 1
     for old_name in renamed:                   # passed: the moved-aside container is history now
         subprocess.run(["docker", "rm", "-f", old_name], capture_output=True, text=True)
         log(c, f"serve: removed '{old_name}' (superseded)")
@@ -472,12 +617,11 @@ def cmd_serve(c, a) -> int:
 def cmd_verify(c, a) -> int:
     container = getattr(a, "container", None)
     if a.url:
-        return _verify(c, None, a.url.rstrip("/"), _vllm_key(c), container=container)
+        return _verify(c, None, _base_url(a.url), _vllm_key(c), container=container)
     if not a.label:
         sys.exit("verify: give a <label> or --url")
     e = read_serve_env(c, a.label)
-    return _verify(c, e, f"http://127.0.0.1:{e.get('PORT', '8000')}", _vllm_key(c),
-                   container=container or container_name(e))
+    return _verify(c, e, local_base(e), engine_key(c, e) or "", container=container or container_name(e))
 
 
 def _verify(c, e, base: str, key: str, container=None) -> int:
@@ -522,9 +666,7 @@ def _verify(c, e, base: str, key: str, container=None) -> int:
                 "client": {"type": "string"},
                 "amounts": {"type": "array", "items": {"type": "number"}}},
                 "required": ["client", "amounts"]}}}]})
-    req = urllib.request.Request(base + "/v1/chat/completions", data=payload.encode(),
-                                 headers={"Authorization": f"Bearer {key}",
-                                          "Content-Type": "application/json"})
+    req = _request(base + "/v1/chat/completions", key, data=payload.encode())
     try:
         with urllib.request.urlopen(req, timeout=180) as r:
             choice = json.loads(r.read())["choices"][0]
