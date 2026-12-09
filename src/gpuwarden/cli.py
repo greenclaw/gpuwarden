@@ -14,13 +14,17 @@ Two modes, one mechanism (cron):
     gwctl set --up 11:00 --down 18:30 --model <label> --days mon-fri --models-dir ~/models
     gwctl install | uninstall      # manage the marker-delimited crontab block
     gwctl up | down                # the actions cron calls (also fine by hand)
+    gwctl down --respect-hold      # keep the pod while $GPUWARDEN_HOLD_FILE names a later time
 """
 import argparse
+import contextlib
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 CLOUD_SH = Path(__file__).resolve().with_name("cloud.sh")   # ships inside the installed package
@@ -43,6 +47,8 @@ DEFAULTS = {
     "MIN_BALANCE": "2.00",     # skip `up` below this — don't raise a pod that dies mid-day
     # Keys file (RUNPOD_API_KEY, VLLM_POD_KEY) — never in a repo, never written by tooling.
     "KEYS_FILE": "~/.config/gpuwarden/keys.env",
+    # `gwctl proxy` clients, one per line: `name key [max_concurrent]` (0600, never in a repo).
+    "PROXY_CLIENTS_FILE": "~/.config/gpuwarden/clients.keys",
     "LOG_FILE": "~/.local/state/gpuwarden.log",
 }
 
@@ -50,6 +56,8 @@ DEFAULTS = {
 def models_dir(c: dict) -> Path:
     return Path(os.path.expanduser(c["MODELS_DIR"])).resolve()
 DAY_CRON = {"mon-fri": "1-5", "every": "*"}
+MAX_HOLD = timedelta(hours=12)   # a hold further ahead is a typo (wrong day or year), not a reservation
+MAX_HOLD_BYTES = 256             # one datetime; anything longer is not a hold file
 
 
 def load_conf() -> dict:
@@ -97,6 +105,18 @@ def log(c: dict, msg: str) -> None:
         print(f"(log write failed: {e})", flush=True)
 
 
+def up_timeout(env: dict) -> int:
+    """How long `cloud.sh up` may take: the create retries (GW_CREATE_ATTEMPTS runpodctl calls, up to ~60s
+    each, GW_CREATE_RETRY_SLEEP between them) plus ~3600s for the health wait and warmup. Defaults give
+    the historical 3900s; a wider create window must widen this too, or a pod that comes up late in the
+    window is cut off by TimeoutExpired while already billing."""
+    attempts = int(env.get("GW_CREATE_ATTEMPTS") or 3)
+    pause = int(env.get("GW_CREATE_RETRY_SLEEP") or 60)
+    # GW_GPU_FALLBACKS: every round tries each extra card too, so each round is that many more create calls.
+    choices = 1 + sum(1 for o in (env.get("GW_GPU_FALLBACKS") or "").split(";") if o.strip())
+    return 3600 + (attempts - 1) * pause + attempts * choices * 60
+
+
 def cloud(c: dict, *args: str, timeout: int = 3900) -> subprocess.CompletedProcess:
     # default outlives cloud.sh's own health wait (120 polls x (curl 8s + sleep 20s) ~= 3400s),
     # otherwise a normal slow community pull raises TimeoutExpired with the pod already live.
@@ -142,7 +162,7 @@ def cmd_up(c, _a) -> int:
         return 0
     log(c, f"up: creating pod for {c['MODEL_LABEL']} (balance ${bal:.2f})")
     try:
-        r = cloud(c, "up", c["MODEL_LABEL"])
+        r = cloud(c, "up", c["MODEL_LABEL"], timeout=up_timeout(load_keys(c)))
     except subprocess.TimeoutExpired as e:
         out = e.output if isinstance(e.output, str) else (e.output or b"").decode("utf-8", "replace")
         log(c, "up: TIMED OUT waiting for cloud.sh — A POD MAY BE LIVE AND BILLING. "
@@ -150,13 +170,63 @@ def cmd_up(c, _a) -> int:
         return 1
     log(c, (r.stdout or "").strip() or "(no stdout)")
     if r.returncode != 0:
-        log(c, f"up: FAILED rc={r.returncode} {(r.stderr or '').strip()[:400]}")
+        # The tail, not the head: with create retries the head is attempt 1 only.
+        log(c, f"up: FAILED rc={r.returncode} {(r.stderr or '').strip()[-1500:]}")
     return r.returncode
 
 
-def cmd_down(c, _a) -> int:
+def held(c) -> bool:
+    """True only for a readable hold time still ahead. In doubt False: a broken hold must never keep
+    a pod billing. Reasons are ascii()-quoted so that logging one cannot fail ahead of the teardown."""
+    path = os.environ.get("GPUWARDEN_HOLD_FILE")
+    if not path:
+        log(c, "down: no hold (GPUWARDEN_HOLD_FILE is unset)")
+        return False
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):    # opening a FIFO blocks, a device may never end
+            log(c, "down: hold ignored (not a regular file)")
+            return False
+        with open(path, "rb") as f:
+            data = f.read(MAX_HOLD_BYTES + 1)          # one extra byte tells "too long" from "fits"
+        if len(data) > MAX_HOLD_BYTES:
+            log(c, f"down: hold ignored (longer than {MAX_HOLD_BYTES} bytes)")
+            return False
+        text = data.decode("utf-8").strip()
+        if not text:
+            log(c, "down: no hold (file is empty)")
+            return False
+        until = datetime.fromisoformat(text)
+        if until.utcoffset() is None:
+            log(c, "down: hold ignored (no UTC offset)")
+            return False
+        ahead = until - datetime.now(timezone.utc)
+    except FileNotFoundError:
+        log(c, "down: no hold (file is missing)")
+        return False
+    except Exception as e:             # whatever went wrong, the teardown still runs
+        log(c, f"down: hold ignored ({ascii(e)})")
+        return False
+    if ahead > MAX_HOLD:
+        log(c, "down: hold ignored (more than 12h ahead)")
+        return False
+    if ahead <= timedelta(0):
+        log(c, f"down: hold expired at {until.isoformat()}")
+        return False
+    log(c, f"down: HELD until {until.isoformat()} — pod kept; the next scheduled down retries")
+    return True
+
+
+def cmd_down(c, a) -> int:
     """Hardened teardown: kill all, then VERIFY. Only an affirmative "no pods" counts as verified —
-    an unreadable status keeps retrying and ends in FAILED, because a half-finished kill keeps billing."""
+    an unreadable status keeps retrying and ends in FAILED, because a half-finished kill keeps billing.
+    Only `--respect-hold` reads the hold; the sweep and local cron run without it."""
+    if getattr(a, "respect_hold", False):
+        try:
+            if held(c):
+                return 0
+        except Exception as e:      # not held: not even a failing log line may skip the teardown
+            with contextlib.suppress(Exception):
+                log(c, f"down: hold ignored ({ascii(e)})")
     for attempt in (1, 2, 3):
         try:
             r = cloud(c, "down", "--all", timeout=600)
@@ -289,12 +359,15 @@ def cmd_view(c, _a) -> int:
 
 
 def main() -> int:
-    from . import metal
+    from . import metal, proxy
     p = argparse.ArgumentParser(description="GPU serve lifecycle: rented pods (up/down) "
                                             "and your own cards (provision/serve/verify)")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("view", "install", "uninstall", "up", "down"):
+    for name in ("view", "install", "uninstall", "up"):
         sub.add_parser(name)
+    s = sub.add_parser("down", help="terminate every pod, then verify")
+    s.add_argument("--respect-hold", action="store_true",
+                   help="keep the pod while the time in $GPUWARDEN_HOLD_FILE is still ahead")
     s = sub.add_parser("set")
     for opt in ("--up", "--down", "--sweep", "--model", "--tz"):
         s.add_argument(opt)
@@ -314,6 +387,10 @@ def main() -> int:
                    help="stop other vLLM serves holding the GPU first (one card = one serve)")
     s.add_argument("--recreate", action="store_true",
                    help="restart even if already up: fresh engine, empty prefix cache")
+    s = sub.add_parser("proxy", help="nginx in front of a metal serve: per-client keys, "
+                                     "changed by a reload instead of an engine restart")
+    s.add_argument("label")
+    s.add_argument("action", choices=("up", "reload", "check", "clients", "down"))
     s = sub.add_parser("verify", help="health + engine facts/flags + tool-calling acceptance")
     s.add_argument("label", nargs="?")
     s.add_argument("--url")
@@ -324,7 +401,7 @@ def main() -> int:
     return {"view": cmd_view, "set": cmd_set, "install": cmd_install, "uninstall": cmd_uninstall,
             "up": cmd_up, "down": cmd_down, "provision": metal.cmd_provision,
             "render": metal.cmd_render, "serve": metal.cmd_serve,
-            "verify": metal.cmd_verify}[a.cmd](c, a)
+            "verify": metal.cmd_verify, "proxy": proxy.cmd_proxy}[a.cmd](c, a)
 
 
 if __name__ == "__main__":

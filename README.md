@@ -111,6 +111,29 @@ Two environment switches make `up` fail closed instead of leaving a pod billing:
 tears the pod down when it never becomes healthy, and `GW_WARMUP_STRICT=1` tears it down when `WARMUP_CMD` fails
 three times (the hook retries either way). Unset, both keep the pod and warn.
 
+## Holding the pod past the scheduled down
+
+`gwctl down --respect-hold` keeps the pod until a given time ("reserve until 16:00"). Only this flag reads a
+hold: plain `gwctl down`, including the late sweep and the cron block from `gwctl install`, ignores it.
+
+- `GPUWARDEN_HOLD_FILE` names the hold file.
+- The file holds one ISO 8601 datetime **with a UTC offset**, e.g. `2026-12-01T16:00:00+00:00` (surrounding
+  whitespace is fine).
+- Before that time: `down: HELD until …`, exit 0, RunPod is not called. From that time on: the normal verified
+  teardown.
+- In doubt it tears down, and the log says why. Unset variable, missing or empty file mean no hold. Ignored:
+  anything but a regular file, more than 256 bytes, unreadable or unparseable content, a datetime without an
+  offset, a time more than 12 hours ahead.
+
+A hold only skips a run, so something has to run `down` again after it expires. On Kubernetes, schedule
+`gwctl down --respect-hold` every 30 minutes across the hold window, mount an optional ConfigMap
+`gpuwarden-hold` (key `until`) as the hold file, and keep the late sweep without the flag. To set a hold:
+
+```bash
+kubectl create configmap gpuwarden-hold --from-literal=until=2026-12-01T16:00:00+00:00 \
+  -o yaml --dry-run=client | kubectl apply -f -
+```
+
 ## Run it in a container
 
 Cron lives **inside the image**, so the host gains no system daemon and no packages — useful when the
@@ -174,6 +197,79 @@ Set `CONTAINER_NAME` in `serve.env` to keep an existing container's name (log sh
 often key on it); otherwise gwctl names it `gw-<label>`. An upgrade is then a one-line diff to `IMAGE`
 plus `gwctl serve <label> --replace`, and the rollback is the same command after reverting the line.
 
+### Per-client keys without restarts (`gwctl proxy`)
+
+vLLM reads `--api-key` once, at startup: adding or revoking a key is a cold start, minutes of a dead
+endpoint. Its key also guards only `/v1`, `/v2` and `/inference` — `/invocations` and `/tokenize`
+answer without one. `gwctl proxy` puts nginx in front of a metal serve:
+
+```bash
+# serve.env
+HOST=127.0.0.1        # the engine stops listening on the network — and runs with NO key
+PORT=8001
+PROXY_PORT=8000       # clients keep the URL they had
+VLLM_MAX_N_SEQUENCES=1   # optional, passed to the engine: we serve n=1 (vLLM default 16384)
+
+# ~/.config/gpuwarden/clients.keys  (chmod 600) — name key [max_concurrent]
+prod    <key>
+qa-bot  <key>  4      # over 4 parallel requests -> 429
+gwctl   <key>         # optional: the key `check` uses for the full acceptance through the proxy
+```
+
+- nginx is the only authentication: it maps each bearer to a client name and strips the header;
+  the engine has no `--api-key` at all. gwctl serves keyless only when `HOST` is loopback and the
+  proxy is on — any other bind without a key is refused. No/unknown key → 401 on `/v1/*`,
+  `/tokenize`, `/detokenize`; any other path → 403. `/health` stays open; `/metrics` is for local
+  scrapers at `HOST:PORT`.
+- Behind the proxy, give each consumer a line in the clients file — not an extra engine key.
+- Change keys: edit the clients file, then `gwctl proxy <label> reload` — validated, `nginx -t`, reload.
+  New requests see the new keys at once; requests in flight finish untouched. A failed test puts the
+  previous files back and leaves the running config alone.
+- Rotate a client with no gap: add the new key under a second name, reload, move the client, remove
+  the old line, reload.
+- `gwctl serve` starts the proxy only after the engine passed `verify`, and on a failed proxy frees
+  the port before it restores what it replaced — so a first cutover from a directly exposed serve
+  (`--replace`) rolls back cleanly. The proxy runs with `network_mode: host`, so ufw rules on
+  `PROXY_PORT` keep applying.
+- Stage it first — temporary, loopback only, for the cutover: with `PROXY_BIND=127.0.0.1 PROXY_PORT=8010` and the engine untouched,
+  `gwctl proxy <label> up` tries the proxy against the live serve without changing anything clients see.
+  The engine still checks its own key there, so nginx passes the header through and the acceptance
+  runs with the client that holds the engine's current key.
+- A serve on `HOST=0.0.0.0` next to a public proxy is refused: clients could walk around it.
+- Client keys: 32–256 chars of `[A-Za-z0-9._~+/=-]`, unique ignoring case (nginx `map` matching
+  ignores case); names `default`, `include`, `hostnames`, `volatile` are refused.
+- A request line that normalises to something else (`..`, `%2e`, `%2f`, `%5c`, `%00`, `//`) gets 400
+  before routing: nginx routes on the normalised path but forwards the raw one.
+- Every change is tested with `nginx -t` first (in a throwaway container of the configured image),
+  and one change per label runs at a time (`flock`). A changed `PROXY_IMAGE` recreates the proxy,
+  which cuts requests in flight — do it in a quiet moment; key changes never recreate it.
+- `serve` refuses while a proxy runs with another `listen` than serve.env asks for (a staging proxy
+  left up): `gwctl proxy <label> down` first.
+- `tests/stand/stand.sh` runs the boundary against a real nginx and a mock vLLM (needs docker with
+  host networking): 401/403/400 matrix, SSE, caps, reload with streams in flight, guards. It is not
+  part of CI yet.
+
+**Boundary.** Metal compose only — Kubernetes and RunPod sit behind an ingress or the platform's own
+proxy. The scope is per-client keys, a path allowlist, per-client concurrency and reloads. No TLS,
+no external auth (OIDC, mTLS), no rate limiting, no caching: needing any of those is the point to
+move to a real ingress.
+
+**Engine hardening that comes with it** (vLLM `docs/usage/security.md`, v0.34):
+
+- Firewall: deny all incoming except the proxy port and SSH — this is the boundary for the engine's
+  other listeners. Even on one GPU the engine core opens more TCP listeners than its API port, on the
+  host's primary address: in our tests (vLLM 0.34.0, one card) seven random ports. They come from
+  `torch.distributed`, not from vLLM's own sockets: vLLM creates a gloo CPU group per parallel group
+  (`parallel_state.py`, `new_group(..., backend="gloo")`) and loads NCCL, and gloo/NCCL choose their
+  interface themselves (`GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME`).
+  `VLLM_HOST_IP=127.0.0.1` does **not** move them (tried: still on the public
+  address); it only sets the address vLLM's processes use to find each other.
+  `GLOO_SOCKET_IFNAME=lo` and `NCCL_SOCKET_IFNAME=lo` in serve.env (passed to the engine) are the knobs
+  for that — **not yet tried on a real serve**: set them in a restart window and check `ss -ltnp`.
+- `VLLM_MAX_N_SEQUENCES` low (`n=1` is all a chat gateway needs).
+- Never `VLLM_SERVER_DEV_MODE=1`, the profiler or `--enable-tokenizer-info-endpoint` in production.
+- `VLLM_CACHE_ROOT` owner-only: the compile cache can load executable formats.
+
 ## Remote control
 
 The scheduler should live on a machine that is always on; a laptop that sleeps will miss its own
@@ -193,11 +289,19 @@ export GPUWARDEN_HOST=my-server
 | `gwctl set …` | change config; re-renders cron if installed |
 | `gwctl install` / `uninstall` | manage a marker-delimited crontab block (foreign lines preserved) |
 | `gwctl up` | create a pod — idempotent, balance-guarded, fails closed on unknown state |
-| `gwctl down` | terminate everything, then verify; retries; loud failure |
+| `gwctl down [--respect-hold]` | terminate everything, then verify; retries; loud failure; the flag [honors a hold](#holding-the-pod-past-the-scheduled-down) |
 | `gwctl provision [--apply]` | metal: driver/module drift, stale CDI, driver hold, docker + toolkit |
 | `gwctl serve <label> [--replace] [--recreate]` | metal: render compose, start, wait healthy, verify; rolls back on failure |
 | `gwctl verify <label> [--url …] [--container …]` | health, engine facts from the startup log, tool-calling acceptance |
 | `gwctl render <label> [--target k8s] [--stdout]` | write the compose (or a starting-point Deployment) without running it |
+| `gwctl proxy <label> up\|reload\|check\|clients\|down` | metal: nginx with per-client keys in front of the serve; key changes by reload |
+
+## Known limitation
+
+`runpodctl`'s `--env` accepts only a JSON string, so the endpoint key is briefly visible in that
+process's argv during pod creation (readable via `ps` on a shared host). Keep the host single-tenant.
+The proper fix is to create pods through RunPod's GraphQL API, which this tool already uses for status
+and balance.
 
 ## Releasing
 
@@ -224,13 +328,6 @@ git commit --allow-empty -m "chore: release 1.0.0" -m "Release-As: 1.0.0"
 
 The release PR is opened with the workflow token, so CI does not start on it by itself — close and
 reopen the PR to run the checks before merging.
-
-## Known limitation
-
-`runpodctl`'s `--env` accepts only a JSON string, so the endpoint key is briefly visible in that
-process's argv during pod creation (readable via `ps` on a shared host). Keep the host single-tenant.
-The proper fix is to create pods through RunPod's GraphQL API, which this tool already uses for status
-and balance.
 
 ## License
 
